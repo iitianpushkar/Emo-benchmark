@@ -8,12 +8,14 @@ import csv
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import traceback
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from cluster.mosei_cache_subset import resolve_cache_frames  # noqa: E402
 from cluster.mosei_decoded_cache import identity, load_cached  # noqa: E402
+from cluster.predecode_mosei import finished_tasks  # noqa: E402
 
 SPLITS = ("train", "valid", "test")
 AUS = ("AU01", "AU02", "AU04", "AU05", "AU06", "AU07", "AU09", "AU10",
@@ -156,11 +159,13 @@ def main() -> int:
     parser.add_argument("--splits", nargs="+", choices=SPLITS, default=list(SPLITS))
     parser.add_argument("--min-confidence", type=float, default=0.7)
     parser.add_argument("--limit-per-split", type=int)
+    parser.add_argument("--workers", type=int, default=6,
+                        help="Concurrent OpenFace processes (default: 6 for a 12-CPU job)")
     parser.add_argument("--timeout-seconds", type=float, default=300)
     parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
-    if (not 0 <= args.min_confidence <= 1 or args.timeout_seconds <= 0 or
+    if (not 0 <= args.min_confidence <= 1 or args.timeout_seconds <= 0 or args.workers <= 0 or
             args.limit_per_split is not None and args.limit_per_split <= 0):
         parser.error("Invalid confidence threshold, timeout, or limit")
     binary = args.openface_bin.expanduser().resolve()
@@ -177,87 +182,105 @@ def main() -> int:
               "splits": args.splits, "limit_per_split": args.limit_per_split,
               "frame_protocol": {key: protocol[key] for key in ("fps", "min_frames", "max_frames", "frame_size")}}
     if args.verify_only:
-        print(json.dumps({"config": config, "indexed": {key: len(value) for key, value in indexes.items()}}, indent=2))
+        print(json.dumps({"config": config, "workers": args.workers,
+                          "indexed": {key: len(value) for key, value in indexes.items()}}, indent=2))
         return 0
 
     import numpy as np
     import torch
     from PIL import Image
+    torch.set_num_threads(1)
 
     output_dir = args.output_dir.expanduser().resolve()
     config_path = output_dir / "run_config.json"
     if config_path.exists() and json.loads(config_path.read_text()) != config:
         raise ValueError(f"Output configuration changed: {config_path}")
     atomic_json(config_path, config)
+
+    def process_sample(item: tuple[str, dict]) -> tuple[str, str, str, dict]:
+        split, row = item
+        sample_id = row["sample_id"]
+        key = sample_key(sample_id)
+        raw_path = output_dir / "raw" / split / f"{key}.csv"
+        structured_path = output_dir / "structured" / split / f"{key}.csv"
+        state_path = output_dir / "status" / split / f"{key}.json"
+        expected = None
+        try:
+            expected = identity(sample_id, Path(row["video_path"]), protocol)
+            if state_path.exists():
+                old = json.loads(state_path.read_text())
+                if old.get("cache_identity") != expected:
+                    raise ValueError(f"Cached identity changed for {sample_id}")
+                if old.get("status") == "complete" and raw_path.exists() and structured_path.exists():
+                    return split, sample_id, "complete", old.get("detection_counts", {})
+                if old.get("status") == "error" and not args.retry_errors:
+                    return split, sample_id, "error", {}
+            cached = load_cached(cache_dir, expected)
+            if cached is None:
+                raise FileNotFoundError(f"Cached frames unavailable: {sample_id}")
+            frames, metadata = cached[1][0]
+            times = frame_times(metadata, len(frames))
+            with tempfile.TemporaryDirectory(prefix="mosei_openface_") as folder:
+                temporary = Path(folder)
+                images = temporary / "images"
+                results = temporary / "results"
+                images.mkdir()
+                results.mkdir()
+                for index, frame in enumerate(frames, 1):
+                    image = frame.detach().cpu().numpy()
+                    if image.shape[0] != 3:
+                        raise ValueError("Cached frame is not CHW RGB")
+                    image = np.transpose(image, (1, 2, 0))
+                    image = np.clip(image * 255 if np.issubdtype(image.dtype, np.floating) and image.max() <= 1 else image,
+                                    0, 255).astype(np.uint8)
+                    Image.fromarray(image, "RGB").save(images / f"frame_{index:06d}.png")
+                command = [str(binary), "-fdir", str(images), "-out_dir", str(results),
+                           "-of", "sample", "-2Dfp", "-3Dfp", "-pose", "-aus", "-gaze"]
+                child_env = os.environ.copy()
+                child_env.update({"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+                                  "MKL_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"})
+                process = subprocess.run(command, cwd=binary.parent, capture_output=True,
+                                         text=True, timeout=args.timeout_seconds, env=child_env)
+                if process.returncode != 0:
+                    raise RuntimeError(f"OpenFace exited {process.returncode}: {process.stderr[-2000:]}")
+                csv_files = list(results.glob("*.csv"))
+                if len(csv_files) != 1:
+                    raise RuntimeError(f"Expected one OpenFace CSV, found {len(csv_files)}")
+                source = {**row, "split": split}
+                records, counts = parse_openface(csv_files[0], source, times, args.min_confidence)
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(csv_files[0], raw_path.with_suffix(".csv.tmp"))
+                raw_path.with_suffix(".csv.tmp").replace(raw_path)
+                write_csv(structured_path, records)
+            atomic_json(state_path, {"sample_id": sample_id, "split": split, "status": "complete",
+                                     "cache_identity": expected, "sampled_frames": len(frames),
+                                     "record_count": len(records), "detection_counts": dict(counts),
+                                     "raw_csv": str(raw_path), "structured_csv": str(structured_path)})
+            return split, sample_id, "complete", dict(counts)
+        except Exception as exc:
+            atomic_json(state_path, {"sample_id": sample_id, "split": split, "status": "error",
+                                     "cache_identity": expected,
+                                     "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
+            return split, sample_id, "error", {"error": str(exc)}
+
+    work = [(split, row) for split, indexed in indexes.items()
+            for row in (indexed[:args.limit_per_split] if args.limit_per_split else indexed)]
     totals = Counter()
-    for split, indexed in indexes.items():
-        rows = indexed[:args.limit_per_split] if args.limit_per_split else indexed
-        for offset, row in enumerate(rows, 1):
-            sample_id = row["sample_id"]
-            key = sample_key(sample_id)
-            raw_path = output_dir / "raw" / split / f"{key}.csv"
-            structured_path = output_dir / "structured" / split / f"{key}.csv"
-            state_path = output_dir / "status" / split / f"{key}.json"
-            expected = None
-            try:
-                expected = identity(sample_id, Path(row["video_path"]), protocol)
-                if state_path.exists():
-                    old = json.loads(state_path.read_text())
-                    if old.get("cache_identity") != expected:
-                        raise ValueError(f"Cached identity changed for {sample_id}")
-                    if old.get("status") == "complete" and raw_path.exists() and structured_path.exists():
-                        totals["complete"] += 1
-                        continue
-                    if old.get("status") == "error" and not args.retry_errors:
-                        totals["error"] += 1
-                        continue
-                cached = load_cached(cache_dir, expected)
-                if cached is None:
-                    raise FileNotFoundError(f"Cached frames unavailable: {sample_id}")
-                frames, metadata = cached[1][0]
-                times = frame_times(metadata, len(frames))
-                with tempfile.TemporaryDirectory(prefix="mosei_openface_") as folder:
-                    temporary = Path(folder)
-                    images = temporary / "images"
-                    results = temporary / "results"
-                    images.mkdir()
-                    results.mkdir()
-                    for index, frame in enumerate(frames, 1):
-                        image = frame.detach().cpu().numpy()
-                        if image.shape[0] != 3:
-                            raise ValueError("Cached frame is not CHW RGB")
-                        image = np.transpose(image, (1, 2, 0))
-                        image = np.clip(image * 255 if np.issubdtype(image.dtype, np.floating) and image.max() <= 1 else image,
-                                        0, 255).astype(np.uint8)
-                        Image.fromarray(image, "RGB").save(images / f"frame_{index:06d}.png")
-                    command = [str(binary), "-fdir", str(images), "-out_dir", str(results),
-                               "-of", "sample", "-2Dfp", "-3Dfp", "-pose", "-aus", "-gaze"]
-                    process = subprocess.run(command, cwd=binary.parent, capture_output=True,
-                                             text=True, timeout=args.timeout_seconds)
-                    if process.returncode != 0:
-                        raise RuntimeError(f"OpenFace exited {process.returncode}: {process.stderr[-2000:]}")
-                    csv_files = list(results.glob("*.csv"))
-                    if len(csv_files) != 1:
-                        raise RuntimeError(f"Expected one OpenFace CSV, found {len(csv_files)}")
-                    source = {**row, "split": split}
-                    records, counts = parse_openface(csv_files[0], source, times, args.min_confidence)
-                    raw_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(csv_files[0], raw_path.with_suffix(".csv.tmp"))
-                    raw_path.with_suffix(".csv.tmp").replace(raw_path)
-                    write_csv(structured_path, records)
-                atomic_json(state_path, {"sample_id": sample_id, "split": split, "status": "complete",
-                                         "cache_identity": expected, "sampled_frames": len(frames),
-                                         "record_count": len(records), "detection_counts": dict(counts),
-                                         "raw_csv": str(raw_path), "structured_csv": str(structured_path)})
-                totals["complete"] += 1
-                print(f"[{split}] {offset}/{len(rows)} {sample_id}: {dict(counts)}", flush=True)
-            except Exception as exc:
-                atomic_json(state_path, {"sample_id": sample_id, "split": split, "status": "error",
-                                         "cache_identity": expected,
-                                         "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
-                totals["error"] += 1
-                print(f"[{split}] {offset}/{len(rows)} {sample_id}: ERROR {exc}", flush=True)
-        atomic_json(output_dir / "summary.json", {"config": config, "sample_counts": dict(totals)})
+    print(f"Processing {len(work)} clips with {args.workers} OpenFace worker(s); "
+          f"allocated CPUs={os.environ.get('SLURM_CPUS_PER_TASK', 'unknown')}", flush=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        for finished, (_, future) in enumerate(
+                finished_tasks(list(enumerate(work)), executor, process_sample, args.workers), 1):
+            split, sample_id, status, details = future.result()
+            totals[status] += 1
+            print(f"[{finished}/{len(work)}] {split} {sample_id}: {status} {details}", flush=True)
+            if finished % 25 == 0:
+                atomic_json(output_dir / "summary.json", {"config": config, "workers": args.workers,
+                                                          "processed": finished, "total": len(work),
+                                                          "sample_counts": dict(totals)})
+    atomic_json(output_dir / "summary.json", {"config": config, "workers": args.workers,
+                                              "processed": len(work), "total": len(work),
+                                              "sample_counts": dict(totals)})
     manifest = output_dir / "manifest.csv"
     temporary = manifest.with_suffix(".csv.tmp")
     with temporary.open("w", newline="", encoding="utf-8") as handle:

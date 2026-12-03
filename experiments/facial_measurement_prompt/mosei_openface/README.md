@@ -49,8 +49,16 @@ python cluster/extract_mosei_openface.py \
 python -u cluster/extract_mosei_openface.py \
   --decoded-cache-dir ../../datasets/mosei/decoded_qwen_6fps_224_v1 \
   --openface-bin "$OPENFACE_BIN" \
-  --output-dir ../../results/mosei_openface
+  --output-dir ../../results/mosei_openface \
+  --workers 6
 ```
+
+For a Slurm allocation with `--cpus-per-task=12`, start with six workers.
+Each worker takes the next available clip and runs a separate OpenFace process
+with its internal math threads limited to one. The main process alone writes
+`summary.json` and `manifest.csv`. `--workers` can be changed on restart
+without invalidating completed clips; use one job writing to an output
+directory at a time.
 
 Use `--limit-per-split 2` with a separate output directory for a smoke test.
 The output contains `raw/<split>/<sample-hash>.csv`,
