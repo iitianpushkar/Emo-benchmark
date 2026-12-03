@@ -12,17 +12,43 @@ low-confidence detections have empty feature columns, and frames with no face
 receive an explicit `no_face` row. The pipeline performs no emotion prediction,
 speaker guessing, or AU verbalization.
 
-From the repository root on the cluster, with OpenFace 2.0 installed:
+## Install OpenFace on the cluster
+
+On a login or transfer node, load the cluster's GCC and OpenCV modules and
+ensure CMake, OpenBLAS, and dlib are available. Build OpenFace in a shared
+directory visible from compute nodes. From the repository root:
 
 ```bash
+mkdir -p ../../tools
+git clone https://github.com/TadasBaltrusaitis/OpenFace.git ../../tools/OpenFace
+cd ../../tools/OpenFace
+bash ./download_models.sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+test -x build/bin/FaceLandmarkVidMulti
+```
+
+OpenFace is a C++ executable with separate model files;
+`pip install -r requirements.txt` installs the Python side but does not
+build OpenFace. See the [official Unix installation guide](https://github.com/TadasBaltrusaitis/OpenFace/wiki/Unix-Installation)
+if the cluster modules or build dependencies need adjustment.
+
+## Run extraction
+
+Return to the repository root on the cluster, with the same modules loaded.
+The examples below use the executable built above:
+
+```bash
+OPENFACE_BIN="$(realpath ../../tools/OpenFace/build/bin/FaceLandmarkVidMulti)"
+
 python cluster/extract_mosei_openface.py \
   --decoded-cache-dir ../../datasets/mosei/decoded_qwen_6fps_224_v1 \
-  --openface-bin /path/to/OpenFace/build/bin/FaceLandmarkVidMulti \
+  --openface-bin "$OPENFACE_BIN" \
   --output-dir ../../results/mosei_openface --verify-only
 
 python -u cluster/extract_mosei_openface.py \
   --decoded-cache-dir ../../datasets/mosei/decoded_qwen_6fps_224_v1 \
-  --openface-bin /path/to/OpenFace/build/bin/FaceLandmarkVidMulti \
+  --openface-bin "$OPENFACE_BIN" \
   --output-dir ../../results/mosei_openface
 ```
 
